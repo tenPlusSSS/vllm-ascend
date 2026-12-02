@@ -17,9 +17,10 @@
 # This file is a part of the vllm-ascend project.
 #
 
+import math
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 import torch
@@ -38,7 +39,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
-from vllm_ascend.utils import get_max_replicated_pcp_prefill
+from vllm_ascend.utils import get_max_replicated_pcp_prefill, model_uses_kpool_indexer
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 
@@ -117,10 +118,34 @@ class AscendPCPAttentionContext:
         )
 
 
+@dataclass(frozen=True)
+class PCPDecodePartitionPlan:
+    """One CPU snapshot shared by graph/DP dispatch and batch partitioning."""
+
+    req_ids: tuple[str, ...]
+    num_scheduled_tokens: np.ndarray
+    is_prefilling_np: np.ndarray
+    # Scheduler counts are cost estimates, not execution sequence lengths.
+    cost_context_lens: np.ndarray
+    owner_ranks: np.ndarray
+    per_rank_num_tokens: tuple[int, ...]
+    per_rank_num_decode_reqs: tuple[int, ...]
+    per_rank_num_prefill_segments: tuple[int, ...]
+    # Includes the one zero-token placeholder row of an empty rank.
+    per_rank_num_local_rows: tuple[int, ...]
+    max_num_tokens: int
+    max_num_local_rows: int
+
+
 class AscendPCPManager(PCPManager):
     """PCP manager that refreshes Ascend-only local-batch metadata."""
 
     vllm_config: VllmConfig
+    decode_balance_policy: Literal["round_robin", "load_balance"] = "round_robin"
+    decode_balance_token_factor: float = 1.5
+    _decode_partition_plan: PCPDecodePartitionPlan | None = None
+    # Temporary owners used only while constructing or consuming a plan.
+    _decode_owner_ranks: np.ndarray | None = None
     kv_cache_config: KVCacheConfig | None = None
     _hidden_restore_idx: torch.Tensor | None
     _global_batch_slot_mappings: torch.Tensor | None
@@ -288,9 +313,282 @@ class AscendPCPManager(PCPManager):
         lacks_tail = (query_lens <= get_max_replicated_pcp_prefill(pcp_size)) & (query_lens != 2 * pcp_size)
         return ~np.asarray(is_prefilling, dtype=np.bool_) | lacks_tail
 
+    @property
+    def decode_balance_enabled(self) -> bool:
+        return (
+            self.is_decode_sharded
+            and self.pcp_world_size > 1
+            and self.dcp_world_size == 1
+            and not model_uses_kpool_indexer(self.vllm_config.model_config)
+            and self.decode_balance_policy == "load_balance"
+        )
+
+    def clear_decode_partition_plan(self) -> None:
+        self._decode_partition_plan = None
+        self._decode_owner_ranks = None
+
+    def prepare_decode_partition(
+        self,
+        req_ids: list[str],
+        num_scheduled_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+        cost_context_lens: np.ndarray,
+    ) -> None:
+        """Plan once from scheduler CPU counts, without waiting for device lengths."""
+        self.clear_decode_partition_plan()
+        if not self.decode_balance_enabled:
+            return
+        counts = num_scheduled_tokens.copy()
+        prefilling = apply_prefill_as_decode_mask(is_prefilling, self._dispatch_prefill_runs_as_decode_np).copy()
+        computed = cost_context_lens.copy()
+        if (
+            counts.ndim != 1
+            or counts.shape != prefilling.shape
+            or counts.shape != computed.shape
+            or len(req_ids) != len(counts)
+            or np.any(counts < 0)
+            or np.any(computed < 0)
+        ):
+            raise ValueError("Invalid PCP decode planning metadata.")
+        owners = self._balance_decode_owners(counts, prefilling, computed)
+        self._decode_owner_ranks = owners
+        try:
+            per_rank_tokens = []
+            per_rank_decodes = []
+            per_rank_prefills = []
+            per_rank_rows = []
+            for rank in range(self.pcp_world_size):
+                chunks = list(self._iter_rank_chunks(rank, counts, prefilling))
+                per_rank_tokens.append(sum(q for _, _, q in chunks))
+                per_rank_prefills.append(sum(bool(prefilling[idx]) for idx, _, _ in chunks))
+                per_rank_decodes.append(len(chunks) - per_rank_prefills[-1])
+                per_rank_rows.append(max(1, len(chunks)))
+        finally:
+            self._decode_owner_ranks = None
+        # Keep the dispatch snapshot independent of mutable runner metadata.
+        for values in (counts, prefilling, computed, owners):
+            values.setflags(write=False)
+        self._decode_partition_plan = PCPDecodePartitionPlan(
+            req_ids=tuple(req_ids),
+            num_scheduled_tokens=counts,
+            is_prefilling_np=prefilling,
+            cost_context_lens=computed,
+            owner_ranks=owners,
+            per_rank_num_tokens=tuple(per_rank_tokens),
+            per_rank_num_decode_reqs=tuple(per_rank_decodes),
+            per_rank_num_prefill_segments=tuple(per_rank_prefills),
+            per_rank_num_local_rows=tuple(per_rank_rows),
+            max_num_tokens=max(per_rank_tokens),
+            max_num_local_rows=max(per_rank_rows),
+        )
+        self._validate_decode_plan_capacity()
+
+    def get_num_tokens_for_dispatch(self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray) -> int:
+        is_prefilling = apply_prefill_as_decode_mask(is_prefilling, self._dispatch_prefill_runs_as_decode_np)
+        plan = self._decode_partition_plan
+        if plan is None:
+            return super().get_num_tokens_for_dispatch(num_scheduled_tokens, is_prefilling)
+        if not (
+            np.array_equal(plan.num_scheduled_tokens, num_scheduled_tokens)
+            and np.array_equal(plan.is_prefilling_np, is_prefilling)
+        ):
+            self.clear_decode_partition_plan()
+            raise RuntimeError("PCP dispatch metadata changed after decode planning.")
+        return plan.max_num_tokens
+
+    def get_num_reqs_for_dispatch(self, num_tokens: int, uniform_token_count: int | None) -> int:
+        """Return the same plan's local row maximum for graph/DP dispatch."""
+        plan = self._decode_partition_plan
+        assert plan is not None
+        if num_tokens != plan.max_num_tokens:
+            self.clear_decode_partition_plan()
+            raise RuntimeError("PCP dispatch token count does not match the decode plan.")
+        if uniform_token_count is not None and (
+            bool(plan.is_prefilling_np.any())
+            or not np.all(plan.num_scheduled_tokens == uniform_token_count)
+            or plan.max_num_local_rows * uniform_token_count != plan.max_num_tokens
+        ):
+            self.clear_decode_partition_plan()
+            raise RuntimeError("PCP uniform dispatch does not match the decode plan.")
+        return plan.max_num_local_rows
+
+    def _get_local_request_capacity(self, num_global_reqs: int) -> int:
+        # At most two prefill segments or one decode row per global request.
+        # The logical bound also supports metadata-only managers without buffers.
+        capacity = max(1, 2 * num_global_reqs)
+        buffers = getattr(self, "_input_buffers", None)
+        if buffers is not None:
+            capacity = min(capacity, buffers.max_num_reqs)
+        block_tables = getattr(self, "_local_block_tables", None)
+        if block_tables is not None:
+            for table in block_tables:
+                capacity = min(capacity, table.shape[0])
+        return capacity
+
+    def _get_decode_token_budget(self, counts: np.ndarray) -> int:
+        """Candidate budget; round-robin fallback may exceed this soft limit."""
+        total_tokens = sum(map(int, counts))
+        # No rank can own more than the global total. Clamp the factor before
+        # multiplication so even a very large finite config cannot overflow.
+        factor = min(self.decode_balance_token_factor, self.pcp_world_size)
+        budget = math.ceil(total_tokens * (factor / self.pcp_world_size))
+        buffers = getattr(self, "_input_buffers", None)
+        if buffers is not None:
+            budget = min(budget, buffers.max_num_tokens)
+        return budget
+
+    def _validate_decode_plan_capacity(
+        self, padded_num_tokens: int | None = None, padded_num_reqs: int | None = None
+    ) -> None:
+        plan = self._decode_partition_plan
+        if plan is None:
+            return
+        try:
+            if padded_num_tokens is not None and padded_num_tokens < plan.max_num_tokens:
+                raise RuntimeError("PCP graph token capacity is smaller than the decode plan.")
+            if padded_num_reqs is not None and padded_num_reqs < plan.max_num_local_rows:
+                raise RuntimeError("PCP graph request capacity is smaller than the decode plan.")
+            rows = plan.max_num_local_rows if padded_num_reqs is None else padded_num_reqs
+            tokens = plan.max_num_tokens if padded_num_tokens is None else padded_num_tokens
+            # Padded graph rows can exceed twice the active request count, so
+            # check their physical capacity separately from placement's bound.
+            buffers = getattr(self, "_input_buffers", None)
+            if buffers is not None and (rows > buffers.max_num_reqs or tokens > buffers.max_num_tokens):
+                raise RuntimeError("PCP decode plan exceeds local input buffer capacity.")
+            block_tables = getattr(self, "_local_block_tables", None)
+            if block_tables is not None and any(rows > table.shape[0] for table in block_tables):
+                raise RuntimeError("PCP decode plan exceeds local block table row capacity.")
+        except RuntimeError:
+            self.clear_decode_partition_plan()
+            raise
+
+    def validate_decode_dispatch(self, batch_desc: BatchExecutionDescriptor) -> None:
+        """Check the final graph/DP descriptor before preparing global tensors."""
+        plan = self._decode_partition_plan
+        if plan is None:
+            return
+        self._validate_decode_plan_capacity(
+            batch_desc.num_tokens,
+            batch_desc.num_reqs if batch_desc.cg_mode == CUDAGraphMode.FULL else None,
+        )
+        if batch_desc.cg_mode == CUDAGraphMode.FULL:
+            q = batch_desc.uniform_token_count
+            if (
+                q is None
+                or q <= 0
+                or batch_desc.num_reqs is None
+                or bool(plan.is_prefilling_np.any())
+                or not np.all(plan.num_scheduled_tokens == q)
+                or batch_desc.num_reqs * q != batch_desc.num_tokens
+            ):
+                self.clear_decode_partition_plan()
+                raise RuntimeError("PCP FULL graph requires a matching uniform decode plan.")
+            if self.global_input_buffers is not None:
+                global_rows = self._get_global_graph_num_reqs(batch_desc.num_reqs, q)
+                if global_rows < len(plan.req_ids):
+                    self.clear_decode_partition_plan()
+                    raise RuntimeError("PCP FULL graph global request capacity is smaller than the decode plan.")
+
+    def _balance_decode_owners(self, counts: np.ndarray, prefilling: np.ndarray, computed: np.ndarray) -> np.ndarray:
+        """Balance decode attention work under request and token constraints.
+
+        Allow request counts to vary within local row capacity. Candidate token
+        counts are bounded by a factor of the global per-rank average and local
+        buffers. Dispatch reads both plan dimensions, including any larger FULL
+        graph demand. An infeasible budget keeps the round-robin layout instead.
+        There is no separate query-token objective; q still enters attention cost.
+        Prefill tokens reserve capacity but contribute no attention work.
+        Only CPU metadata is read; the runner prepares one plan per step.
+        """
+        decode_indices = np.flatnonzero((counts > 0) & ~prefilling)
+        round_robin = np.full(len(counts), -1, dtype=np.int32)
+        round_robin[decode_indices] = np.arange(len(decode_indices)) % self.pcp_world_size
+        if len(decode_indices) <= 1 or self.pcp_world_size == 1:
+            return round_robin
+        if (
+            self.vllm_config.parallel_config.pipeline_parallel_size > 1
+            and self.vllm_config.speculative_config is not None
+        ):
+            # Keep the existing conservative PP/speculation scope until the
+            # target/draft and cross-stage restoration paths have been validated
+            # with nonuniform ownership on all supported models.
+            return round_robin
+
+        # Prefill only reserves dispatch space. Tail chunks may have different
+        # token counts even though PCP balances the overall prefill work.
+        prefill_tokens = [0] * self.pcp_world_size
+        prefill_rows = [0] * self.pcp_world_size
+        if bool(prefilling.any()):
+            for rank in range(self.pcp_world_size):
+                for req_idx, _, query_len in self._iter_rank_chunks(rank, counts, prefilling):
+                    if prefilling[req_idx]:
+                        prefill_tokens[rank] += query_len
+                        prefill_rows[rank] += 1
+
+        request_capacity = self._get_local_request_capacity(len(counts))
+        token_capacity = self._get_decode_token_budget(counts)
+        # Fixed prefill chunks can already exceed the average-based budget on
+        # a rank that receives no decodes. Check them before placing requests.
+        if any(tokens > token_capacity for tokens in prefill_tokens):
+            return round_robin
+        attention_work: dict[int, int] = {}
+        baseline_attention_work = [0] * self.pcp_world_size
+        # Sum visible KV positions for each decode query: q*c + q*(q+1)/2.
+        # Python integers avoid overflow for long contexts and large chunks.
+        for req_idx in decode_indices.tolist():
+            query_len = int(counts[req_idx])
+            work = query_len * int(computed[req_idx]) + query_len * (query_len + 1) // 2
+            attention_work[req_idx] = work
+            owner = int(round_robin[req_idx])
+            baseline_attention_work[owner] += work
+
+        rank_query_tokens = [0] * self.pcp_world_size
+        rank_decode_reqs = [0] * self.pcp_world_size
+        rank_attention_work = [0] * self.pcp_world_size
+
+        owners = round_robin.copy()
+        # Stable request order and rank-order ties make every PCP rank derive
+        # the same owners without another collective.
+        for req_idx in sorted(attention_work, key=lambda idx: -attention_work[idx]):
+            query_len = int(counts[req_idx])
+            owner = min(
+                (
+                    rank
+                    for rank in range(self.pcp_world_size)
+                    if prefill_rows[rank] + rank_decode_reqs[rank] < request_capacity
+                    and prefill_tokens[rank] + rank_query_tokens[rank] + query_len <= token_capacity
+                ),
+                key=lambda rank: rank_attention_work[rank],
+                default=None,
+            )
+            if owner is None:
+                # Whole requests may not fit this budget, even if each one
+                # fits individually. Dispatch will size the fallback layout;
+                # only physical capacities remain hard limits in that case.
+                return round_robin
+            owners[req_idx] = owner
+            rank_decode_reqs[owner] += 1
+            rank_query_tokens[owner] += query_len
+            rank_attention_work[owner] += attention_work[req_idx]
+
+        # Capacity-constrained greedy assignment is a heuristic. Keep the
+        # existing order unless the maximum decode attention work decreases.
+        return owners if max(rank_attention_work) < max(baseline_attention_work) else round_robin
+
     def _iter_rank_chunks(
         self, rank: int, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
     ) -> Iterator[tuple[int, int, int]]:
+        if self.dcp_world_size <= 1 and self._decode_owner_ranks is not None:
+            # Reuse upstream prefill chunks and replace decode ownership only.
+            # Upstream canonicalizes segment order before materializing tensors.
+            if bool(is_prefilling.any()):
+                for idx, offset, length in super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling):
+                    if is_prefilling[idx]:
+                        yield idx, offset, length
+            for idx, count in enumerate(num_scheduled_tokens):
+                if count > 0 and not is_prefilling[idx] and self._decode_owner_ranks[idx] == rank:
+                    yield idx, 0, int(count)
+            return
         if self.dcp_world_size <= 1:
             yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
             return
@@ -335,15 +633,6 @@ class AscendPCPManager(PCPManager):
     def is_decode_sharded(self) -> bool:
         """Use the shared policy after the runner injects vllm_config."""
         return self.vllm_config.parallel_config.pcp_shard_decode_requests
-
-    def get_num_tokens_for_dispatch(
-        self,
-        num_scheduled_tokens: np.ndarray,
-        is_prefilling: np.ndarray,
-    ) -> int:
-        """Size dispatch from the same phase classification as partitioning."""
-        effective_is_prefilling = apply_prefill_as_decode_mask(is_prefilling, self._dispatch_prefill_runs_as_decode_np)
-        return super().get_num_tokens_for_dispatch(num_scheduled_tokens, effective_is_prefilling)
 
     @property
     def global_batch(self) -> AscendInputBatch:
@@ -437,7 +726,25 @@ class AscendPCPManager(PCPManager):
                 is_prefilling_np=effective_is_prefilling,
                 has_prefill=bool(effective_is_prefilling.any()),
             )
-        local_batch = super().partition_batch(partition_input, batch_desc)
+        plan = self._decode_partition_plan
+        try:
+            if plan is not None:
+                if not (
+                    plan.req_ids == tuple(input_batch.req_ids)
+                    and np.array_equal(plan.num_scheduled_tokens, input_batch.num_scheduled_tokens)
+                    and np.array_equal(plan.is_prefilling_np, effective_is_prefilling)
+                ):
+                    raise RuntimeError("PCP partition metadata changed after decode planning.")
+                # Cost used the scheduler snapshot. Execution lengths may have
+                # been rejection-corrected in prepare_inputs since then; they
+                # do not change ownership or token/request capacity.
+                self.validate_decode_dispatch(batch_desc)
+                self._decode_owner_ranks = plan.owner_ranks
+            local_batch = super().partition_batch(partition_input, batch_desc)
+        finally:
+            # Never re-plan after dispatch. Retain upstream's stored local
+            # layout for draft prefill; only discard temporary planning state.
+            self.clear_decode_partition_plan()
         assert isinstance(local_batch, AscendInputBatch)
         self._global_batch = input_batch
 

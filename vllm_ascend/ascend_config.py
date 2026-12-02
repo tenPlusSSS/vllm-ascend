@@ -538,6 +538,8 @@ class AscendConfig:
         {
             "refresh": false,
             "enable_cpu_binding": true,
+            "pcp_decode_balance_policy": "round_robin",
+            "pcp_decode_balance_token_factor": 1.5,
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
@@ -665,6 +667,9 @@ class AscendConfig:
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
+    # MRV2 sharded decode policy; token/request capacities remain constraints.
+    pcp_decode_balance_policy: Literal["round_robin", "load_balance"] = "round_robin"
+    pcp_decode_balance_token_factor: float = Field(default=1.5, ge=1.0, allow_inf_nan=False, strict=True)
     shared_engram: SharedEngramConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;

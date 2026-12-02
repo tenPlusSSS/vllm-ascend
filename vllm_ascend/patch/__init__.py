@@ -1406,14 +1406,16 @@
 #    Why:
 #       With sharded PCP decode, the dispatch token count is rank-local, but
 #       the runner still passes the global request count, so no uniform decode
-#       graph matches.
+#       graph matches. Load balancing can also change both local maxima.
 #    How:
-#       When `parallel_config.pcp_shard_decode_requests` holds, derive the request
-#       count from the local tokens and the uniform query length.
+#       Consume local token and request maxima from the same partition plan
+#       and validate the final graph/DP descriptor before preparing inputs.
+#       Without a plan, retain the existing uniform sharded-decode correction.
 #    Related PR (if no, explain why):
 #       No upstream PR yet; vLLM #52162 still passes the global request count.
 #    Future Plan:
-#       Remove once upstream dispatches sharded PCP decode with local counts.
+#       Remove once upstream dispatch consumes both local dimensions from the
+#       PCP partition plan and validates the selected graph capacity.
 #
 # ** 34. File: worker/patch_worker_profiler.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -56,6 +56,8 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_force_eplb`                 | bool | `False` | Force a deterministic round-robin expert routing to measure the EPLB performance ceiling. **Analysis and profiling only — never enable in production.** It replaces the real MoE router output, so model results and accuracy are invalid. |
 | `multistream_overlap_shared_expert` | bool | `False` | Whether to enable multi-stream shared expert. This option only takes effect on MoE models with shared experts. |
 | `enable_cpu_binding`                | bool | `True`  | Enables Ascend-native CPU binding on ARM servers. Set to `False` to disable. See [CPU Binding](../feature_guide/cpu_binding.md). |
+| `pcp_decode_balance_policy`         | str | `"round_robin"` | MRV2 sharded PCP decode placement: `round_robin` or `load_balance`. See [PCP decode load balancing](#pcp-decode-load-balancing). |
+| `pcp_decode_balance_token_factor`   | float | `1.5` | Finite number at least `1.0`. Limits candidate rank-local tokens relative to the global per-rank average; used only by `load_balance`. |
 | `pa_shape_list`                     | list | `[]`    | The custom shape list of page attention ops.                                                              |
 | `enable_kv_nz`                      | bool | `False` | Whether to enable KV cache NZ layout. This option only takes effect on models using MLA (e.g., DeepSeek).                                      |
 | `kv_pool_range_debug`               | bool | `False` | Emit JSON audit logs for KV pool whole-key operations, per-layer ranges, and commits. Use instead of the legacy `VLLM_ASCEND_KVPOOL_RANGE_DEBUG` environment variable; keep disabled during normal operation to avoid per-layer logging overhead. |
@@ -79,6 +81,63 @@ The following table lists additional configuration options available in vLLM Asc
 | `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
 
 The details of each configuration option are as follows:
+
+<span id="pcp-decode-load-balancing"></span>**PCP decode load balancing**
+
+Enable the optional placement policy with:
+
+```json
+{
+  "pcp_decode_balance_policy": "load_balance",
+  "pcp_decode_balance_token_factor": 1.5
+}
+```
+
+Merge these keys into `--additional-config`. The default `round_robin` retains
+the existing placement. This policy requires MRV2, PCP greater than one, DCP equal
+to one, and `parallel_config.pcp_shard_decode_requests` enabled. KPool indexer
+models retain upstream placement even when upstream enables decode sharding. The historical
+`enable_pcp_decode_sharding` and `enable_dsa_cp` keys are not needed on this main
+branch and must not be carried over from an older launch command.
+
+For each scheduled decode request, the planner estimates attention work as
+`q * c + q * (q + 1) / 2`, where `q` is the number of query tokens in this step
+and `c` is the scheduler's CPU-side computed-token count. It greedily places
+larger requests first to reduce the maximum sum of estimated work on any rank.
+There is no separate weighted token-count objective. Prefill chunks retain the
+existing PCP split and reserve capacity without contributing to this objective.
+Cached one-token prompt tails classified as decode by the current main branch
+use that same classification during planning, dispatch and partitioning. Their
+request lifecycle state remains unchanged.
+
+Each candidate rank must fit its local request buffers and block-table rows.
+Its total scheduled tokens, including prefill chunks, must not exceed the smaller
+of the local token buffer capacity and
+`ceil(factor * total_scheduled_tokens / PCP_size)`. A request is never split across
+decode owners. If the candidate does not fit or does not strictly improve the
+maximum estimated work, the planner keeps round-robin. This fallback may exceed
+the average-based budget; physical buffer and graph capacities remain mandatory.
+
+The same per-step plan supplies **both token and request maxima** to graph/DP
+dispatch and is then consumed by partitioning. Uneven ownership may select a
+larger captured graph or the upstream non-FULL execution path. Final descriptor
+capacities are checked before preparing inputs; an inconsistent descriptor raises
+an error instead of silently changing placement after dispatch.
+
+Scheduler counts can be optimistic during asynchronous speculative decoding.
+They are used only for placement cost: the existing execution-length corrections,
+positions, sampling and draft restoration paths remain in place. Planning does
+not read device tensors, wait on device events, or add collectives. Fixed-query
+speculative verification can use this policy; runners using adaptive verification
+skip planning even on steps without drafts, because they capture variable-query
+graphs. Pipeline parallelism combined with speculation conservatively
+keeps round-robin ownership.
+
+This cost is a causal-attention proxy, not a model of NPU execution time or sparse
+attention kernels. Lower estimated work does not guarantee higher throughput:
+CPU planning, extra graph padding, communication and other model operators can
+outweigh the attention improvement. Validate correctness and measure steady-state
+performance on the target deployment before selecting this policy.
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 

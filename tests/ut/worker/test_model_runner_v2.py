@@ -50,6 +50,8 @@ def _make_runner(*args, **kwargs):
     runner.model = torch.nn.Module()
     runner._is_diffusion_gemma = False
     runner.ascend_config = SimpleNamespace(
+        pcp_decode_balance_policy="round_robin",
+        pcp_decode_balance_token_factor=1.5,
         scheduler_config=SimpleNamespace(),
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
         kvpp_config=SimpleNamespace(size=1),
@@ -81,6 +83,7 @@ def _make_runner(*args, **kwargs):
     runner._debugger_started = False
     runner.attn_groups = []
     runner._target_uses_flashmla = False
+    runner.pcp_manager = None
     runner.adaptive_verification = None
     runner.input_buffers = SimpleNamespace(dummy_num_tokens=None)  # type: ignore[assignment]
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
@@ -1662,6 +1665,8 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
     runner.max_num_reqs = runner.vllm_config.scheduler_config.max_num_seqs
     runner.pcp_manager = MagicMock(spec=AscendPCPManager)
     runner.pcp_manager.max_num_local_reqs = 16
+    runner.ascend_config.pcp_decode_balance_policy = "load_balance"
+    runner.ascend_config.pcp_decode_balance_token_factor = 2.0
     runner.model_state = SimpleNamespace(pcp_manager=None, kvpp_runtime=None)
     runner.speculator = SimpleNamespace()
     runner.model_config = SimpleNamespace(architecture=architecture, hf_config=SimpleNamespace())
@@ -1717,6 +1722,8 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
     assert runner.kvpp == "kvpp"
     assert runner.model_state.kvpp_runtime == "kvpp"
     runner.pcp_manager.set_runner_state.assert_called_once_with(runner.vllm_config, seen["cfg"], runner.input_buffers)
+    assert runner.pcp_manager.decode_balance_policy == "load_balance"
+    assert runner.pcp_manager.decode_balance_token_factor == 2.0
     runner.pcp_manager.set_speculator.assert_not_called()
     assert runner.model_state.pcp_manager is runner.pcp_manager
 
@@ -2018,6 +2025,7 @@ def _run_prepare_inputs(
         patch("vllm_ascend.worker.v2.model_runner.update_cos_sin"),
     ):
         prepared = runner.prepare_inputs(scheduler_output, batch_req_state, batch_desc, 0)
+        batch.constructor_kwargs = make_batch.call_args.kwargs
         batch.is_padding = make_batch.call_args.kwargs["is_padding"]
         assert make_batch.call_args.kwargs["decode_graph_eligible"] == batch_req_state.decode_graph_eligible
         assert make_batch.call_args.kwargs["prefill_runs_as_decode_np"] is batch_req_state.prefill_runs_as_decode_np
@@ -2033,6 +2041,33 @@ def test_prepare_inputs_common_path():
     assert out is partitioned
     runner.eplb.set_batch_phase.assert_called_once_with(True)
     np.testing.assert_array_equal(runner.input_buffers.seq_lens_cpu[:2], np.array([3, 4], dtype=np.int32))
+
+
+@pytest.mark.parametrize("full_graph", [False, True])
+def test_prepare_inputs_separates_planned_local_rows_from_global_request_arrays(full_graph):
+    runner, scheduler, state, desc = _prepare_inputs_runner(full_cg=full_graph)
+    desc.num_reqs = 3
+    desc.num_tokens = 6
+    if full_graph:
+        desc.uniform_token_count = 2
+        state.has_prefill = False
+        state.is_prefilling_np[:] = False
+        state.decode_graph_eligible = True
+    manager = SimpleNamespace(
+        _decode_partition_plan=object(),
+        validate_decode_dispatch=Mock(),
+        get_global_graph_num_reqs=Mock(return_value=4 if full_graph else None),
+        partition_batch=Mock(side_effect=lambda batch, descriptor: batch),
+    )
+    runner.pcp_manager = manager
+    out, batch = _run_prepare_inputs(runner, scheduler, state, desc)
+    assert out is batch
+    manager.validate_decode_dispatch.assert_called_once_with(desc)
+    manager.partition_batch.assert_called_once_with(batch, desc)
+    # FULL expands to the global graph capacity. Non-FULL local segment rows
+    # must not expand the global request metadata (two actual requests here).
+    assert batch.constructor_kwargs["num_reqs_after_padding"] == (4 if full_graph else 2)
+    assert batch.constructor_kwargs["num_tokens_after_padding"] == (8 if full_graph else 6)
 
 
 @pytest.mark.parametrize("enabled", [True, False])
