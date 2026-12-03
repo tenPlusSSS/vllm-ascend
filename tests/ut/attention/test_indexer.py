@@ -15,6 +15,7 @@ from vllm.v1.attention.ops import pcp
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MLAAttentionSpec, SparseCacheRole
 
 from vllm_ascend.attention import indexer as indexer_module
+from vllm_ascend.attention.context_parallel.pcp_indexer import PCPIndexerPlan
 from vllm_ascend.attention.indexer import (
     AscendSFAIndexerBackend,
     AscendSFAIndexerCache,
@@ -242,6 +243,32 @@ def test_sfa_indexer_metadata_builder_emits_full_slot_mapping_under_pcp(mock_cos
     # builder emits the full slot mapping instead of the input-token slice.
     assert metadata.uses_pcp_sharded_layout
     assert metadata.slot_mapping is common.slot_mapping
+
+
+@patch("vllm_ascend.attention.indexer.get_ascend_config")
+@patch("vllm_ascend.attention.indexer.get_cos_and_sin_mla")
+def test_pcp_indexer_capture_and_runtime_update_the_same_inputs(mock_cos_sin, mock_config):
+    mock_cos_sin.return_value = (torch.zeros(4, 1, 1, 8), torch.zeros(4, 1, 1, 8))
+    builder = _make_builder(pcp_size=2)
+    common = _make_common_metadata()
+    context = _make_decode_pcp_context()
+    common.pcp_context, common.pcp_cache_group_idx = context, 0
+    context.hidden_restore_idx = torch.arange(4)
+    context.global_block_tables = (common.block_table_tensor,)
+    context.global_batch.query_start_loc_np = common.query_start_loc_cpu.numpy()
+    context.global_batch.seq_lens = common.seq_lens
+    context.indexer_plan = PCPIndexerPlan((0,), 1, True)
+    captured = builder.build_for_cudagraph_capture(common).pcp_indexer
+    assert captured is not None
+    assert captured.lengths.tolist() == [5]
+    context.indexer_plan = PCPIndexerPlan((1,), 1, True)
+    replay = builder.build(0, common).pcp_indexer
+    assert replay is not captured
+    assert replay.lengths.data_ptr() == captured.lengths.data_ptr()
+    assert captured.lengths.tolist() == [6]
+    assert captured.restored.tolist() == [2]
+    context.indexer_plan = None
+    assert builder.build(0, common).pcp_indexer is None
 
 
 @pytest.mark.parametrize("capture", [False, True])
@@ -920,3 +947,44 @@ def test_sharded_pcp_prefill_uses_global_history_and_local_query_rows(
 def test_hisparse_indexer_remap_capacity(capture_size, expected_rows):
     builder = _make_builder(pcp_size=2, hisparse_stride=3, capture_size=capture_size)
     assert builder._table_capacity[0] == expected_rows
+
+
+@pytest.mark.parametrize(
+    "active,c8,cooperative", [(0, True, True), (0, True, False), (0, False, True), (1, True, False)]
+)
+def test_pcp_indexer_forward_routes_empty_helpers_and_ordinary_scans(monkeypatch, active, c8, cooperative):
+    backend = MagicMock()
+    backend.enable_sparse_li_c8, backend._sharded_dcp = c8, False
+    backend.n_head, backend.head_dim, backend.topk_tokens = 32, 128, 2048
+    backend.k_cache.kv_cache = (object(), object())
+    backend._select_execution_paths.return_value = (None, False, False)
+    hidden = torch.zeros(1, 1)
+    q = torch.zeros(1, 32, 128, dtype=torch.int8)
+    weights = torch.ones(1, 32, dtype=torch.float16)
+    backend._forward_q.return_value = (q, weights, q.shape)
+    backend.forward_k.return_value = (None, None, weights)
+    backend._gather_cache_inputs.return_value = (None, None, None)
+    lengths = torch.tensor([active], dtype=torch.int32)
+    meta = SimpleNamespace(
+        cos=None,
+        sin=None,
+        cache_scatter_indices=None,
+        kv_gather_block_ids=None,
+        num_actual_tokens=active,
+        actual_seq_lengths_query=lengths,
+        actual_seq_lengths_key=lengths,
+        topk_selector=None,
+        pcp_indexer=SimpleNamespace(metadata=object()) if cooperative else None,
+    )
+    exchange = Mock(return_value=(q, weights, weights))
+    scan = Mock(return_value=(object(), object()))
+    merge, ordinary = Mock(), Mock()
+    monkeypatch.setattr(indexer_module, "prepare_pcp_indexer_queries", exchange)
+    monkeypatch.setattr(indexer_module, "select_pcp_indexer_candidates", scan)
+    monkeypatch.setattr(indexer_module, "finish_pcp_indexer_topk", merge)
+    monkeypatch.setattr(indexer_module.DeviceOperator, "indexer_select_post_process", ordinary)
+    out = AscendSFAIndexerBackend.forward(backend, hidden, hidden, hidden, meta)
+    participates = cooperative and c8
+    assert exchange.call_count == scan.call_count == merge.call_count == int(participates)
+    assert ordinary.call_count == int(active > 0 and not participates)
+    assert out is (merge.return_value if participates else ordinary.return_value if active else None)

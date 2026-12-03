@@ -36,6 +36,13 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_cp_max_num_reqs,
     get_pcp_num_replicated_tokens,
 )
+from vllm_ascend.attention.context_parallel.pcp_indexer import (
+    PCPIndexerInputs,
+    build_pcp_indexer_metadata,
+    finish_pcp_indexer_topk,
+    prepare_pcp_indexer_queries,
+    select_pcp_indexer_candidates,
+)
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     _index_select_kv_blocks,
     as_byte_view,
@@ -232,6 +239,7 @@ class AscendSFAIndexerMetadata:
     # The selector receives ``(q_li, weights, indexer, metadata, q_li_scale)``;
     # ``q_li_scale`` is set only when LI C8 has already quantized ``q_li``.
     topk_selector: Any | None = None
+    pcp_indexer: PCPIndexerInputs | None = None
     local_visible_lengths: torch.Tensor | None = None
     # Shared verbatim by the A5 metadata producer and QLI consumer.
     qli_dcp_args: dict[str, Any] | None = None
@@ -450,6 +458,15 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 self.c8_k_scale_cache_dtype = torch.float32
             elif self.c8_k_cache_dtype == torch.int8:
                 self.c8_k_scale_cache_dtype = torch.float16
+
+        if get_ascend_config().enable_pcp_indexer_sharding and self.enable_sparse_li_c8:
+            if (
+                self.c8_k_cache_dtype != torch.int8
+                or self.n_head not in (32, 64)
+                or self.head_dim != 128
+                or self.topk_tokens != 2048
+            ):
+                raise ValueError("PCP Triton indexer requires INT8, 32 or 64 heads, head_dim=128 and topk=2048")
 
         self.enable_sparse_li_c4 = get_ascend_config().is_sparse_li_c4_layer(self.k_cache.prefix)
         if self.enable_sparse_li_c4:
@@ -1151,7 +1168,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 handles.append(handle)
             kv_cache = tuple(gathered_cache)
 
-        if indexer_metadata.num_actual_tokens > 0:
+        cooperative = getattr(indexer_metadata, "pcp_indexer", None) if self.enable_sparse_li_c8 else None
+        if getattr(indexer_metadata, "topk_selector", None) is not None:
+            cooperative = None
+        if indexer_metadata.num_actual_tokens > 0 or cooperative is not None:
             assert self.wk_weights_proj is not None
             assert self.wq_b is not None
             assert indexer_metadata.actual_seq_lengths_query is not None
@@ -1176,12 +1196,28 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         for handle in handles:
             if handle is not None:
                 handle.wait()
-        if indexer_metadata.num_actual_tokens == 0:
+        if indexer_metadata.num_actual_tokens == 0 and cooperative is None:
             return None
 
         topk_selector = getattr(indexer_metadata, "topk_selector", None)
         if topk_selector is not None:
             return topk_selector(q_li, weights, self, indexer_metadata, q_li_scale)
+        if cooperative is not None:
+            assert q_li_scale is not None
+            layout = cooperative.metadata
+            query, weights, scales = prepare_pcp_indexer_queries(
+                q_li.reshape(-1, self.n_head, self.head_dim), weights, q_li_scale, layout
+            )
+            ids, scores = select_pcp_indexer_candidates(
+                query,
+                weights,
+                scales,
+                kv_cache[INDEXER_K_CACHE_SLOT],
+                kv_cache[INDEXER_SCALE_CACHE_SLOT],
+                layout,
+                self.topk_tokens,
+            )
+            return finish_pcp_indexer_topk(ids, scores, layout, hidden_states.shape[0])
         if self._sharded_dcp and indexer_metadata.kv_gather_block_ids is None:
             from vllm_ascend.attention.context_parallel.sharded_indexer import distributed_topk
 
@@ -1351,6 +1387,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         self._dcp_block_table_buffers: dict[object, torch.Tensor] = {}
         self._dcp_slot_mapping_buffers: dict[object, torch.Tensor] = {}
         self._sharded_seq_buffers: dict[object, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._pcp_indexer_graph_buffers: dict = {}
         self._pcp_indexer_slot_mapping_buffers: dict[object, torch.Tensor] = {}
         self._lim_token_masks: dict[object, CpuGpuBuffer] = {}
         self._cache_scatter_indices_buffers: dict[object, torch.Tensor] = {}
@@ -1931,7 +1968,17 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                 ),
             )
 
+        pcp_indexer = None
+        if is_pcp_sharded and getattr(pcp_context, "indexer_plan", None) is not None:
+            pcp_indexer = build_pcp_indexer_metadata(
+                common_attn_metadata,
+                pcp_context,
+                kwargs["pcp_cache_group_idx"],
+                block_size,
+                self._pcp_indexer_graph_buffers,
+            )
         metadata = AscendSFAIndexerMetadata(
+            pcp_indexer=pcp_indexer,
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
             slot_mapping=slot_mapping,
             seq_lens=seq_lens,

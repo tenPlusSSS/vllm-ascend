@@ -132,7 +132,7 @@ from vllm_ascend.utils import (
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
 from vllm_ascend.worker.utils import disable_compilation
-from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
+from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager, PCPIndexerAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_state,
     initialize_kernel_block_table_buffers,
@@ -568,6 +568,9 @@ class NPUModelRunner(GPUModelRunner):
             if self.pcp_manager is not None:
                 assert isinstance(self.pcp_manager, AscendPCPManager)
                 self.pcp_manager.set_runner_state(self.vllm_config, kv_cache_config, self.input_buffers)
+                if self.ascend_config.enable_pcp_indexer_sharding:
+                    self.pcp_manager.indexer_min_seq_len = self.ascend_config.pcp_indexer_sharding_min_seq_len
+                    self.pcp_manager.indexer_max_requests = self.ascend_config.pcp_indexer_sharding_max_requests
                 if isinstance(self.speculator, DraftModelSpeculator):
                     self.pcp_manager.set_speculator(self.speculator)
                 self.model_state.pcp_manager = self.pcp_manager
@@ -1766,7 +1769,10 @@ def graph_manager_wrapper(model_runner):
         decode_query_lens: Mapping[int, int] | None = None,
     ):
         assert decode_query_lens is not None
-        return ModelAclGraphManager(
+        manager = ModelAclGraphManager
+        if cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY and model_runner.ascend_config.enable_pcp_indexer_sharding:
+            manager = PCPIndexerAclGraphManager
+        return manager(
             vllm_config,
             device,
             cudagraph_mode,

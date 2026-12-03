@@ -36,6 +36,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.attention.context_parallel.pcp_indexer import PCPIndexerPlan, plan_pcp_indexer_step
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
 from vllm_ascend.utils import get_max_replicated_pcp_prefill
@@ -67,6 +68,8 @@ class AscendPCPAttentionContext:
     local_num_tokens: int | None = None
     # Local request order, including dual-chunk duplicates and graph padding.
     local_request_state_indices: torch.Tensor | None = None
+
+    indexer_plan: PCPIndexerPlan | None = None
 
     # Shared across steps, with storage isolated from the local Group mapping.
     _kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = field(
@@ -126,6 +129,10 @@ class AscendPCPManager(PCPManager):
     _global_batch_slot_mappings: torch.Tensor | None
     _gathered_kv_slot_mappings: torch.Tensor | None
     _pad_slot_id: torch.Tensor
+    indexer_min_seq_len: int | None = None
+    indexer_max_requests: int = 0
+    capture_mixed_indexer: bool = False
+    _indexer_plan: PCPIndexerPlan | None = None
     # The runner's global input buffers, which back global graph metadata.
     global_input_buffers: AscendInputBuffers | None = None
     # Draft-only attention layers; metadata built only for them runs replicated.
@@ -397,6 +404,10 @@ class AscendPCPManager(PCPManager):
         assert batch_desc.num_reqs is not None and batch_desc.uniform_token_count is not None
         return self._get_global_graph_num_reqs(batch_desc.num_reqs, batch_desc.uniform_token_count)
 
+    def _indexer_capacity(self, local_tokens: int) -> int:
+        capacity = self._get_global_graph_num_reqs(local_tokens, query_len=1)
+        return min(self.indexer_max_requests or capacity, capacity)
+
     def _get_global_graph_num_reqs(self, num_local_reqs: int, query_len: int) -> int:
         assert self.global_input_buffers is not None
         return min(
@@ -481,6 +492,19 @@ class AscendPCPManager(PCPManager):
         """Refresh Ascend-only local metadata after upstream PCP partitioning."""
         local_batch.is_dummy = getattr(global_batch, "is_dummy", False)
         self._pad_hidden_restore_idx(global_batch)
+        self._indexer_plan = None
+        if self.indexer_min_seq_len is not None and not local_batch.is_dummy:
+            full_graph = padded_num_reqs is not None
+            # In eager there is no shape bucket. Every rank must use the same
+            # request cap even when its local share of the batch is empty.
+            capacity = (
+                self._indexer_capacity(local_batch.num_tokens_after_padding)
+                if full_graph
+                else self.indexer_max_requests or global_batch.num_reqs
+            )
+            self._indexer_plan = plan_pcp_indexer_step(
+                global_batch, self.indexer_min_seq_len, capacity, full_graph=full_graph
+            )
         if not self.is_decode_sharded:
             local_batch = self._pad_replicated_decode_graph(global_batch, local_batch)
         elif padded_num_reqs is not None:
@@ -801,7 +825,13 @@ class AscendPCPManager(PCPManager):
         # Capture and replay consume the same restore-index storage.
         hidden_restore_idx = self._hidden_restore_idx_buffer[:num_tokens]
         torch.arange(num_tokens, device=self.device, out=hidden_restore_idx)
+        plan = (
+            PCPIndexerPlan((0,), self._indexer_capacity(input_batch.num_tokens_after_padding), True)
+            if self.capture_mixed_indexer
+            else None
+        )
         return AscendPCPAttentionContext(
+            indexer_plan=plan,
             global_batch=global_batch,
             local_request_state_indices=input_batch.idx_mapping,
             local_num_tokens=input_batch.num_tokens_after_padding,
@@ -864,6 +894,7 @@ class AscendPCPManager(PCPManager):
             )
         return AscendPCPAttentionContext(
             global_batch=global_batch,
+            indexer_plan=self._indexer_plan,
             local_request_state_indices=local_batch.idx_mapping,
             local_num_tokens=local_batch.num_tokens_after_padding,
             _kernel_block_table_groups=self._kernel_block_table_groups,
