@@ -16,29 +16,75 @@ from vllm_ascend.attention.context_parallel import pcp_indexer
 
 
 @pytest.mark.parametrize(
-    "minimum,cap,expected",
+    "lengths,minimum,expected",
     [
-        (131073, 5, (1, 2, 3)),
-        (131073, 2, (2, 3)),
-        (131073, 1, (2,)),
-        (131072, 5, (0, 1, 2, 3)),
-        (300000, 5, ()),
-        (0, 0, ()),
+        ([262144] + [2048] * 7, 131073, (0,)),
+        ([2048, 159744, 165888] + [2048] * 5, 160000, (1, 2)),
+        ([159744, 159744, 2048], 159744, (0, 1)),
+        ([159744, 159744], 159745, ()),
+        ([262144, 32768, 32769], 131073, (0, 2)),
+        ([262145, 32769, 32770], 131073, (0, 2)),
+        ([128, 64], 0, ()),
+        ([], 0, ()),
     ],
 )
-@pytest.mark.parametrize("full_graph", [False, True])
-def test_step_plan(minimum, cap, expected, full_graph):
+@pytest.mark.parametrize("graph_slots", [None, 8])
+def test_step_plan(lengths, minimum, expected, graph_slots):
+    n = len(lengths)
+    # The backing arrays also contain a stale row beyond the real requests.
     batch = SimpleNamespace(
-        num_reqs=6,
-        num_scheduled_tokens=np.array([1, 1, 1, 1, 3, 1, 1]),
-        num_computed_tokens_np=np.array([131071, 131072, 199999, 199999, 250000, 250000, 250000]),
-        is_prefilling_np=np.array([False, False, False, False, False, True, False]),
+        num_reqs=n,
+        num_scheduled_tokens=np.ones(n + 1, dtype=np.int32),
+        num_computed_tokens_np=np.array([*lengths, 999999]) - 1,
+        is_prefilling_np=np.zeros(n + 1, dtype=bool),
     )
-    plan = pcp_indexer.plan_pcp_indexer_step(batch, minimum, cap, full_graph=full_graph)
+    plan = pcp_indexer.plan_pcp_indexer_step(batch, minimum, 8, graph_slots=graph_slots)
     if expected:
-        assert plan == pcp_indexer.PCPIndexerPlan(expected, cap if full_graph else len(expected), full_graph)
+        assert plan == pcp_indexer.PCPIndexerPlan(expected, graph_slots or len(expected), graph_slots is not None)
     else:
         assert plan is None
+
+
+def test_mixed_step_keeps_full_scans_and_ignores_unscheduled_rows():
+    batch = SimpleNamespace(
+        num_reqs=5,
+        num_scheduled_tokens=np.array([1, 1, 1, 3, 0]),
+        num_computed_tokens_np=np.array([159999, 119999, 99999, 119997, 999999]),
+        is_prefilling_np=np.array([False, False, True, False, False]),
+    )
+    assert pcp_indexer.plan_pcp_indexer_step(batch, 150000, 8).requests == (0,)
+    batch.num_computed_tokens_np[2] = 160000
+    assert pcp_indexer.plan_pcp_indexer_step(batch, 150000, 8) is None
+
+
+@pytest.mark.parametrize("world", [2, 3, 8])
+def test_step_plan_minimizes_peak_then_number_selected(world):
+    # Independent oracle. Partition the actual pages on every rank and try
+    # every subset, including ties and lengths near a partial last page.
+    page = pcp_indexer.SFA_INDEXER_KERNEL_BLOCK_SIZE
+
+    def native_peak(length):
+        pages = (length + page - 1) // page
+        ends = [min(length, (pages * r // world) * page) for r in range(world + 1)]
+        return max(end - start for start, end in zip(ends, ends[1:]))
+
+    for longest in range(world * page - 1, 2 * world * page + 2):
+        peak = native_peak(longest)
+        lengths = np.array([longest, longest, peak, peak + 1])
+        batch = SimpleNamespace(
+            num_reqs=len(lengths),
+            num_scheduled_tokens=np.ones(4, dtype=int),
+            num_computed_tokens_np=lengths - 1,
+            is_prefilling_np=np.zeros(4, dtype=bool),
+        )
+        shard_peaks = [native_peak(length) for length in lengths]
+
+        def objective(selected, lengths=lengths, shard_peaks=shard_peaks):
+            return max(shard_peaks[i] if i in selected else length for i, length in enumerate(lengths)), len(selected)
+
+        plan = pcp_indexer.plan_pcp_indexer_step(batch, 0, world)
+        best = min(objective({i for i in range(4) if mask & (1 << i)}) for mask in range(16))
+        assert objective(plan.requests if plan else ()) == best
 
 
 def score_row(query, weights, scales, cache, table, length, topk):

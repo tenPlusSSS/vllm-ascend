@@ -686,7 +686,6 @@ class AscendConfig:
     # Accept the optimized backend spelling used by existing experiment configs.
     pcp_indexer_merge_backend: Literal["triton_merge"] = "triton_merge"
     pcp_indexer_sharding_min_seq_len: int = Field(default=128 * 1024 + 1, ge=0)
-    pcp_indexer_sharding_max_requests: int = Field(default=0, ge=0)
     mix_placement: bool = False
     # When non-zero, force the MC2 combine stage's comm quant_mode to this
     # value (e.g. 4 = MXFP float8_e4m3 communication quantization) regardless of the
@@ -2151,6 +2150,11 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         "batch_job_sched_config",
     }
     kwargs = {k: v for k, v in additional_config.items() if k not in _NON_USER_INPUT_KEYS}
+    if "pcp_indexer_sharding_max_requests" in kwargs:
+        kwargs.pop("pcp_indexer_sharding_max_requests")
+        logger.warning_once(
+            "Remove pcp_indexer_sharding_max_requests from additional_config. PCP now selects requests automatically."
+        )
     unknown_keys = sorted(set(kwargs) - AscendConfig.__dataclass_fields__.keys())
     # vLLM-Omni shares this mapping with the platform plugin. Preserve its
     # extension keys on VllmConfig while excluding them from Ascend validation.

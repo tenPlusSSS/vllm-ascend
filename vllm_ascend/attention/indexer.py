@@ -37,6 +37,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
 from vllm_ascend.attention.context_parallel.pcp_indexer import (
+    SFA_INDEXER_KERNEL_BLOCK_SIZE,
     PCPIndexerInputs,
     UnshardedIndexerV2Inputs,
     build_pcp_indexer_metadata,
@@ -425,7 +426,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
-        return [128]
+        return [SFA_INDEXER_KERNEL_BLOCK_SIZE]
 
     # ---- model-side impl interface (per-layer instance) ----
 

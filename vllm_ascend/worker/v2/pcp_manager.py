@@ -130,7 +130,6 @@ class AscendPCPManager(PCPManager):
     _gathered_kv_slot_mappings: torch.Tensor | None
     _pad_slot_id: torch.Tensor
     indexer_min_seq_len: int | None = None
-    indexer_max_requests: int = 0
     capture_mixed_indexer: bool = False
     _indexer_plan: PCPIndexerPlan | None = None
     # The runner's global input buffers, which back global graph metadata.
@@ -404,10 +403,6 @@ class AscendPCPManager(PCPManager):
         assert batch_desc.num_reqs is not None and batch_desc.uniform_token_count is not None
         return self._get_global_graph_num_reqs(batch_desc.num_reqs, batch_desc.uniform_token_count)
 
-    def _indexer_capacity(self, local_tokens: int) -> int:
-        capacity = self._get_global_graph_num_reqs(local_tokens, query_len=1)
-        return min(self.indexer_max_requests or capacity, capacity)
-
     def _get_global_graph_num_reqs(self, num_local_reqs: int, query_len: int) -> int:
         assert self.global_input_buffers is not None
         return min(
@@ -494,16 +489,13 @@ class AscendPCPManager(PCPManager):
         self._pad_hidden_restore_idx(global_batch)
         self._indexer_plan = None
         if self.indexer_min_seq_len is not None and not local_batch.is_dummy:
-            full_graph = padded_num_reqs is not None
-            # In eager there is no shape bucket. Every rank must use the same
-            # request cap even when its local share of the batch is empty.
-            capacity = (
-                self._indexer_capacity(local_batch.num_tokens_after_padding)
-                if full_graph
-                else self.indexer_max_requests or global_batch.num_reqs
+            graph_slots = (
+                self._get_global_graph_num_reqs(local_batch.num_tokens_after_padding, query_len=1)
+                if padded_num_reqs is not None
+                else None
             )
             self._indexer_plan = plan_pcp_indexer_step(
-                global_batch, self.indexer_min_seq_len, capacity, full_graph=full_graph
+                global_batch, self.indexer_min_seq_len, self.pcp_world_size, graph_slots=graph_slots
             )
         if not self.is_decode_sharded:
             local_batch = self._pad_replicated_decode_graph(global_batch, local_batch)
@@ -826,7 +818,9 @@ class AscendPCPManager(PCPManager):
         hidden_restore_idx = self._hidden_restore_idx_buffer[:num_tokens]
         torch.arange(num_tokens, device=self.device, out=hidden_restore_idx)
         plan = (
-            PCPIndexerPlan((0,), self._indexer_capacity(input_batch.num_tokens_after_padding), True)
+            PCPIndexerPlan(
+                (0,), self._get_global_graph_num_reqs(input_batch.num_tokens_after_padding, query_len=1), True
+            )
             if self.capture_mixed_indexer
             else None
         )

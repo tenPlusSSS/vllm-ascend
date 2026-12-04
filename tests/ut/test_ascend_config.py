@@ -729,6 +729,7 @@ class TestAscendConfig(TestBase):
             "xlite_graph_config": {"enabled": False, "full_mode": True},
             "finegrained_tp_config": {"lmhead_tensor_parallel_size": "0"},
             "mega_moe_max_tokens": 32768,
+            "pcp_indexer_sharding_max_requests": 1,  # accepted from older launch scripts
         }
         ascend_config = init_ascend_config(test_vllm_config)
         self.assertEqual(ascend_config.eplb_config.load_collection_phase, "decode")
@@ -2722,7 +2723,7 @@ def test_pcp_indexer_opt_in_configuration():
     config.enable_sparse_li_c8 = True
     assert config.enable_indexer_v2_unsharded is False
     assert config.pcp_indexer_sharding_min_seq_len == 131073
-    assert config.pcp_indexer_sharding_max_requests == 0
+    assert "pcp_indexer_sharding_max_requests" not in AscendConfig.__dataclass_fields__
     vc = SimpleNamespace(
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=8, decode_context_parallel_size=1, pcp_shard_decode_requests=True
@@ -2757,7 +2758,6 @@ def test_pcp_indexer_opt_in_configuration():
             config._validate_pcp_indexer_sharding(vc)
     for invalid in (
         {"enable_indexer_v2_unsharded": "unknown"},
-        {"pcp_indexer_sharding_max_requests": -1},
         {"pcp_indexer_sharding_min_seq_len": -1},
         {"pcp_indexer_merge_backend": "torch"},
     ):

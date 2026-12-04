@@ -44,14 +44,14 @@ def test_threshold_changes_and_owner_switch_in_the_same_captured_bucket(monkeypa
     try:
         tokens, heads, dim, block, slots = 2, 32, 128, 128, 3
         scenarios = [
-            ([0, 1, 0], [minimum - 1, 1, 128]),
-            ([0, 1, 0], [minimum, 128, 1]),
-            ([1, 0, 1], [max(8193, minimum + block), minimum, 1]),
-            ([0, 1, 0], [minimum + block, minimum + 1, minimum + 3]),
-            ([WORLD_SIZE - 1], [max(4097, minimum)]),
-            ([1, 0], [1, 127]),
+            ([0, 1, 0], [minimum - 1, 1, 128], ()),
+            ([0, 1, 0], [minimum, 128, 1], (0,)),
+            ([1, 0, 1], [minimum + block, minimum - block, 1], (0, 1)),
+            ([0, 1, 0], [minimum + block, minimum + 1, minimum + 3], (0, 1, 2)),
+            ([WORLD_SIZE - 1], [minimum], (0,)),
+            ([1, 0], [1, 127], ()),
         ]
-        width = (max(max(lengths) for _, lengths in scenarios) + block - 1) // block
+        width = (max(max(lengths) for _, lengths, _ in scenarios) + block - 1) // block
         rng = torch.Generator().manual_seed(24)
         keys_cpu = torch.randint(-4, 5, (3 * width, block, 1, dim), dtype=torch.int8, generator=rng)
         cache = keys_cpu.npu()
@@ -95,7 +95,7 @@ def test_threshold_changes_and_owner_switch_in_the_same_captured_bucket(monkeypa
                 query_start_loc_np=np.arange(n + 1),
                 seq_lens=torch.tensor(lengths, device="npu", dtype=torch.int32),
             )
-            plan = pcp_indexer.plan_pcp_indexer_step(batch, minimum, slots, full_graph=True)
+            plan = pcp_indexer.plan_pcp_indexer_step(batch, minimum, WORLD_SIZE, graph_slots=slots)
             if capture_mixed:
                 plan = pcp_indexer.PCPIndexerPlan((0,), slots, True)
             context = SimpleNamespace(
@@ -105,7 +105,7 @@ def test_threshold_changes_and_owner_switch_in_the_same_captured_bucket(monkeypa
                 global_block_tables=(pages.npu(),),
             )
             inputs = pcp_indexer.build_pcp_indexer_metadata(common, context, 0, block, graph_buffers)
-            return inputs, local, query, weights, scales, pages
+            return inputs, local, query, weights, scales, pages, plan
 
         def forward(inputs):
             if inputs is None:
@@ -151,8 +151,9 @@ def test_threshold_changes_and_owner_switch_in_the_same_captured_bucket(monkeypa
 
         # No matches, one match, two on different owners, all selected, an idle
         # helper and a return to ordinary replay. Only two graphs are captured.
-        for owners, lengths in scenarios:
-            inputs, local, query, weights, scales, pages = stage(owners, lengths)
+        for owners, lengths, selected in scenarios:
+            inputs, local, query, weights, scales, pages, plan = stage(owners, lengths)
+            assert (plan.requests if plan else ()) == selected
             graph, result = graphs[inputs is not None]
             graph.replay()
             result_cpu = result.cpu()

@@ -11,6 +11,8 @@ from vllm.distributed import get_pcp_group
 
 from vllm_ascend.device.device_op import DeviceOperator
 
+SFA_INDEXER_KERNEL_BLOCK_SIZE = 128
+
 
 @dataclass(frozen=True)
 class PCPIndexerPlan:
@@ -21,20 +23,36 @@ class PCPIndexerPlan:
     full_graph: bool
 
 
-def plan_pcp_indexer_step(batch, minimum: int, capacity: int, *, full_graph: bool) -> PCPIndexerPlan | None:
-    """Use only shared CPU batch state. A configured cap prioritizes the longest eligible requests."""
+def plan_pcp_indexer_step(
+    batch, minimum: int, world_size: int, *, graph_slots: int | None = None
+) -> PCPIndexerPlan | None:
+    """Minimize the longest visible KV scan, then the number of shared decode requests."""
     n = batch.num_reqs
-    lengths = batch.num_computed_tokens_np[:n] + 1
-    eligible = np.flatnonzero(
-        (batch.num_scheduled_tokens[:n] == 1) & ~batch.is_prefilling_np[:n] & (lengths >= minimum)
-    )
-    if not eligible.size or capacity <= 0:
+    scheduled = batch.num_scheduled_tokens[:n]
+    lengths = batch.num_computed_tokens_np[:n] + scheduled
+    decode = (scheduled == 1) & ~batch.is_prefilling_np[:n]
+    longest = int(lengths.max(where=decode, initial=0))
+    if longest == 0 or longest < minimum:
         return None
-    if eligible.size > capacity:
-        order = np.argsort(-lengths[eligible].astype(np.int64), kind="stable")
-        eligible = np.sort(eligible[order[:capacity]])
-    requests = tuple(eligible.tolist())
-    return PCPIndexerPlan(requests, capacity if full_graph else len(requests), full_graph)
+
+    # With pages split at floor(num_pages * rank / world_size), every full
+    # cycle gives each rank one page. Of the remaining tokens the largest
+    # shard gets at most one extra page (the last rank gets a lone partial
+    # page). This maximum is monotone in length, so only compute it once.
+    page = SFA_INDEXER_KERNEL_BLOCK_SIZE
+    cycles, tail = divmod(longest, world_size * page)
+    target = cycles * page + min(page, tail)
+    if not decode.all():
+        # Eager batches can contain prefill or multi-token rows. Keep their
+        # full visible lengths as a lower bound and ignore unscheduled rows.
+        target = max(target, int(lengths.max(where=(scheduled > 0) & ~decode, initial=0)))
+    requests = tuple(np.flatnonzero(decode & (lengths > target)).tolist())
+    if not requests:
+        return None
+    if graph_slots is None:
+        return PCPIndexerPlan(requests, len(requests), False)
+    assert len(requests) <= graph_slots, "The FULL graph bucket must cover the selected global decode rows"
+    return PCPIndexerPlan(requests, graph_slots, True)
 
 
 @dataclass
