@@ -40,6 +40,7 @@ def _make_builder(
     interleave: int = 128,
     hisparse_stride: int | None = None,
     capture_size: int = 0,
+    unsharded_v2=False,
 ) -> AscendSFAIndexerMetadataBuilder:
     kv_cache_spec = FullAttentionSpec(
         block_size=physical_block_size,
@@ -69,6 +70,10 @@ def _make_builder(
         None if num_speculative_tokens is None else SimpleNamespace(num_speculative_tokens=num_speculative_tokens)
     )
     with (
+        patch(
+            "vllm_ascend.attention.indexer.get_ascend_config",
+            return_value=SimpleNamespace(enable_indexer_v2_unsharded=unsharded_v2),
+        ),
         patch(
             "vllm_ascend.attention.indexer.select_common_block_size",
             return_value=_KERNEL_BLOCK_SIZE,
@@ -269,6 +274,29 @@ def test_pcp_indexer_capture_and_runtime_update_the_same_inputs(mock_cos_sin, mo
     assert captured.restored.tolist() == [2]
     context.indexer_plan = None
     assert builder.build(0, common).pcp_indexer is None
+
+
+@pytest.mark.parametrize("mode", [False, True, "match_sharded"])
+@patch("vllm_ascend.attention.indexer.get_cos_and_sin_mla")
+def test_ordinary_v2_capture_and_decode_eligibility(mock_cos_sin, mode):
+    mock_cos_sin.return_value = (torch.zeros(4, 1, 1, 8), torch.zeros(4, 1, 1, 8))
+    builder = _make_builder(unsharded_v2=mode)
+    common = _make_common_metadata()
+    assert builder.build(0, common).unsharded_v2 is None  # multi-token prefill
+    common.max_query_len = 1
+    common.num_actual_tokens = 2
+    common.query_start_loc = common.query_start_loc_cpu = torch.arange(3, dtype=torch.int32)
+    assert builder.build(0, common).unsharded_v2 is None  # one-token prefill
+    capture = builder.build_for_cudagraph_capture(common).unsharded_v2
+    common.is_prefilling.zero_()
+    decode = builder.build(0, common).unsharded_v2
+    if mode:
+        assert capture is not None and decode is not None and capture is not decode
+        assert capture.match_sharded == decode.match_sharded == (mode == "match_sharded")
+        assert capture.key_lens.data_ptr() == decode.key_lens.data_ptr() == common.seq_lens.data_ptr()
+        assert capture.block_table.data_ptr() == common.block_table_tensor.data_ptr()
+    else:
+        assert capture is decode is None
 
 
 @pytest.mark.parametrize("capture", [False, True])
@@ -950,9 +978,13 @@ def test_hisparse_indexer_remap_capacity(capture_size, expected_rows):
 
 
 @pytest.mark.parametrize(
-    "active,c8,cooperative", [(0, True, True), (0, True, False), (0, False, True), (1, True, False)]
+    "active,c8,cooperative",
+    [(0, True, True), (0, True, False), (0, False, True), (1, True, False), (1, True, True), (1, False, False)],
 )
-def test_pcp_indexer_forward_routes_empty_helpers_and_ordinary_scans(monkeypatch, active, c8, cooperative):
+@pytest.mark.parametrize("full_scan_v2", [False, True])
+def test_pcp_indexer_forward_routes_empty_helpers_and_ordinary_scans(
+    monkeypatch, active, c8, cooperative, full_scan_v2
+):
     backend = MagicMock()
     backend.enable_sparse_li_c8, backend._sharded_dcp = c8, False
     backend.n_head, backend.head_dim, backend.topk_tokens = 32, 128, 2048
@@ -975,6 +1007,7 @@ def test_pcp_indexer_forward_routes_empty_helpers_and_ordinary_scans(monkeypatch
         actual_seq_lengths_key=lengths,
         topk_selector=None,
         pcp_indexer=SimpleNamespace(metadata=object()) if cooperative else None,
+        unsharded_v2=SimpleNamespace(scan=Mock()) if full_scan_v2 else None,
     )
     exchange = Mock(return_value=(q, weights, weights))
     scan = Mock(return_value=(object(), object()))
@@ -986,5 +1019,11 @@ def test_pcp_indexer_forward_routes_empty_helpers_and_ordinary_scans(monkeypatch
     out = AscendSFAIndexerBackend.forward(backend, hidden, hidden, hidden, meta)
     participates = cooperative and c8
     assert exchange.call_count == scan.call_count == merge.call_count == int(participates)
-    assert ordinary.call_count == int(active > 0 and not participates)
-    assert out is (merge.return_value if participates else ordinary.return_value if active else None)
+    uses_v2 = active > 0 and not participates and c8 and full_scan_v2
+    if full_scan_v2:
+        assert meta.unsharded_v2.scan.call_count == int(uses_v2)
+    assert ordinary.call_count == int(active > 0 and not participates and not uses_v2)
+    if uses_v2:
+        assert out is meta.unsharded_v2.scan.return_value
+    else:
+        assert out is (merge.return_value if participates else ordinary.return_value if active else None)

@@ -53,6 +53,59 @@ class PCPIndexerMetadata:
 
 
 @dataclass
+class UnshardedIndexerV2Inputs:
+    """Full-history inputs shared by the ordinary decode layers for one forward."""
+
+    query_start_loc: torch.Tensor
+    key_lens: torch.Tensor
+    block_table: torch.Tensor
+    tokens: int
+    match_sharded: bool
+    native_metadata: dict[tuple[int, int, int], torch.Tensor] = field(default_factory=dict)
+
+    @cached_property
+    def visible_lengths(self) -> torch.Tensor:
+        # Single-token decode. Repeated offsets skip empty request rows.
+        ends = self.query_start_loc[1:]
+        rows = torch.arange(self.tokens, dtype=torch.long, device=ends.device)
+        request = torch.searchsorted(ends.long(), rows, right=True).clamp(max=ends.numel() - 1)
+        return torch.where(rows < ends[-1], self.key_lens.index_select(0, request), 0).to(torch.int32).view(-1, 1)
+
+    def scan(
+        self,
+        query: torch.Tensor,
+        weights: torch.Tensor,
+        query_scale: torch.Tensor,
+        key_cache: torch.Tensor,
+        key_scale: torch.Tensor,
+        topk: int,
+    ) -> torch.Tensor:
+        if self.match_sharded:
+            ids, _ = select_pcp_indexer_candidates(query, weights, query_scale, key_cache, key_scale, self, topk)
+            return ids
+        metadata = _v2_metadata(self, query, topk, mask_mode=3)
+        ids, _ = torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
+            query.contiguous(),
+            key_cache,
+            weights.to(torch.float16).contiguous(),
+            query_scale.reshape(query.shape[:-1]).to(torch.float16).contiguous(),
+            key_scale.squeeze(2),
+            topk,
+            2,  # INT8
+            cu_seqlens_q=self.query_start_loc,
+            seqused_k=self.key_lens,
+            block_table=self.block_table,
+            metadata=metadata,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            mask_mode=3,
+            cmp_ratio=1,
+            return_value=0,
+        )
+        return ids
+
+
+@dataclass
 class PCPIndexerInputs:
     """Stable inputs to the mixed graph. The QLI layout is computed inside the model forward."""
 
@@ -191,21 +244,9 @@ def _build_native_layout(inputs: PCPIndexerInputs) -> PCPIndexerMetadata:
     )
 
 
-def select_pcp_indexer_candidates(
-    query: torch.Tensor,
-    weights: torch.Tensor,
-    query_scale: torch.Tensor,
-    key_cache: torch.Tensor,
-    key_scale: torch.Tensor,
-    metadata: PCPIndexerMetadata,
-    topk: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return local indices and the native A3 FP32 comparator scores.
-
-    PA_BBND is V2's spelling for the existing [blocks, block_size, N, D]
-    cache. PCP partitions each selected request's table and length.
-    Preserve the native score scale (arch22 uses QK / 1024) on every rank.
-    """
+def _v2_metadata(
+    metadata: PCPIndexerMetadata | UnshardedIndexerV2Inputs, query: torch.Tensor, topk: int, mask_mode: int
+) -> torch.Tensor:
     heads, dim = query.shape[1:]
     shape_key = (heads, dim, topk)
     if shape_key not in metadata.native_metadata:
@@ -222,9 +263,22 @@ def select_pcp_indexer_candidates(
             max_seqlen_k=-1,
             layout_q="TND",
             layout_k="PA_BBND",
-            mask_mode=0,
+            mask_mode=mask_mode,
             cmp_ratio=1,
         )
+    return metadata.native_metadata[shape_key]
+
+
+def select_pcp_indexer_candidates(
+    query: torch.Tensor,
+    weights: torch.Tensor,
+    query_scale: torch.Tensor,
+    key_cache: torch.Tensor,
+    key_scale: torch.Tensor,
+    metadata: PCPIndexerMetadata | UnshardedIndexerV2Inputs,
+    topk: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Scan the supplied PA_BBND pages and return indices and native A3 FP32 comparator scores."""
     return DeviceOperator.indexer_select_local_candidates(
         query,
         weights,
@@ -235,7 +289,7 @@ def select_pcp_indexer_candidates(
         metadata.key_lens,
         query_scale,
         metadata.visible_lengths,
-        qli_metadata=metadata.native_metadata[shape_key],
+        qli_metadata=_v2_metadata(metadata, query, topk, mask_mode=0),
         topk=topk,
     )
 

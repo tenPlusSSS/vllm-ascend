@@ -2720,6 +2720,7 @@ def test_pcp_indexer_opt_in_configuration():
     defaults = {"sparse_kv_offload_config": SimpleNamespace(enabled=False)}
     config = AscendConfig(**defaults, enable_pcp_indexer_sharding=True, pcp_indexer_merge_backend="triton_merge")
     config.enable_sparse_li_c8 = True
+    assert config.enable_indexer_v2_unsharded is False
     assert config.pcp_indexer_sharding_min_seq_len == 131073
     assert config.pcp_indexer_sharding_max_requests == 0
     vc = SimpleNamespace(
@@ -2742,11 +2743,20 @@ def test_pcp_indexer_opt_in_configuration():
         vc.parallel_config.pcp_shard_decode_requests = False
         with pytest.raises(ValueError, match="pcp_shard_decode_requests"):
             config._validate_pcp_indexer_sharding(vc)
+        # Independent full-scan controls also work without a PCP group.
+        vc.parallel_config.prefill_context_parallel_size = 1
+        for mode in (True, "match_sharded"):
+            control = AscendConfig(**defaults, enable_indexer_v2_unsharded=mode)
+            control.enable_sparse_li_c8 = True
+            control._validate_v2_indexer_decode(vc)
+            assert control.enable_indexer_v2_unsharded == mode
+        vc.parallel_config.prefill_context_parallel_size = 8
         vc.parallel_config.pcp_shard_decode_requests = True
         vc.attention_config.indexer_kv_dtype = "fp8"
         with pytest.raises(ValueError, match="INT8"):
             config._validate_pcp_indexer_sharding(vc)
     for invalid in (
+        {"enable_indexer_v2_unsharded": "unknown"},
         {"pcp_indexer_sharding_max_requests": -1},
         {"pcp_indexer_sharding_min_seq_len": -1},
         {"pcp_indexer_merge_backend": "torch"},

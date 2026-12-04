@@ -294,3 +294,58 @@ def test_v2_returns_scores_once_and_reuses_batch_metadata_across_layers(monkeypa
     assert native.call_args.args[5] is batch.query_start_loc
     assert native.call_args.args[6] is batch.key_lens
     assert native.call_args.args[8] is batch.visible_lengths
+
+
+@pytest.mark.parametrize("match_sharded", [False, True])
+def test_ordinary_v2_scans_full_cache_without_collectives(monkeypatch, match_sharded):
+    offsets = torch.tensor([0, 1, 1, 2], dtype=torch.int32)
+    lengths = torch.tensor([131073, 0, 159744], dtype=torch.int32)
+    table = torch.tensor([[9, 3], [0, 0], [7, 1]], dtype=torch.int32)
+    query = torch.zeros(4, 32, 128, dtype=torch.int8)
+    key = torch.zeros(8, 128, 1, 128, dtype=torch.int8)[::2]
+    kscale = torch.ones(8, 128, 1, 1, dtype=torch.float16)[::2]
+    weights = torch.ones(4, 32)
+    ids = torch.zeros(4, 1, 2048, dtype=torch.int32)
+    public = Mock(return_value=(ids, None))
+    candidates = Mock(return_value=(ids, torch.zeros_like(ids, dtype=torch.float32)))
+    producer = Mock(return_value=torch.empty(1024, dtype=torch.int32))
+    monkeypatch.setattr(pcp_indexer, "get_pcp_group", Mock(side_effect=AssertionError("unexpected PCP collective")))
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2_metadata", producer, raising=False)
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2", public, raising=False)
+    monkeypatch.setattr(pcp_indexer.DeviceOperator, "indexer_select_local_candidates", candidates)
+    for step in range(2):
+        lengths[0] += step
+        inputs = pcp_indexer.UnshardedIndexerV2Inputs(offsets, lengths, table, 4, match_sharded)
+        for _ in range(2):  # two indexer layers using the same per-forward metadata
+            assert inputs.scan(query, weights, weights, key, kscale, 2048) is ids
+        assert producer.call_count == step + 1
+        assert producer.call_args.kwargs["mask_mode"] == (0 if match_sharded else 3)
+        assert producer.call_args.kwargs["cu_seqlens_q"] is offsets
+        assert producer.call_args.kwargs["seqused_k"] is lengths
+        if match_sharded:
+            public.assert_not_called()
+            args = candidates.call_args.args
+            assert args[2] is key and args[4] is table and args[6] is lengths
+            assert args[8].flatten().tolist() == [131073 + step, 159744, 0, 0]
+        else:
+            candidates.assert_not_called()
+            assert public.call_args.kwargs["return_value"] == 0
+            assert public.call_args.kwargs["mask_mode"] == 3
+            assert public.call_args.kwargs["block_table"] is table
+            assert public.call_args.args[4].stride(0) == kscale.stride(0)
+            assert public.call_args.args[2].dtype == public.call_args.args[3].dtype == torch.float16
+
+
+def test_ordinary_candidate_prefixes_follow_replayed_request_rows():
+    class Visible(torch.nn.Module):
+        def forward(self, offsets, lengths):
+            return pcp_indexer.UnshardedIndexerV2Inputs(offsets, lengths, torch.empty(0), 4, True).visible_lengths
+
+    offsets = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
+    lengths = torch.tensor([127, 4096, 159744], dtype=torch.int32)
+    traced = torch.export.export(Visible(), (offsets, lengths)).module()
+    offsets.copy_(torch.tensor([0, 0, 1, 2]))
+    lengths.copy_(torch.tensor([0, 160001, 262144]))
+    assert traced(offsets, lengths).flatten().tolist() == [160001, 262144, 0, 0]
+    offsets.zero_()
+    assert traced(offsets, lengths).flatten().tolist() == [0, 0, 0, 0]

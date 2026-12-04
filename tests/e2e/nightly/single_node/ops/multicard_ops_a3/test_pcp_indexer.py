@@ -23,8 +23,9 @@ WORLD_SIZE = int(os.environ.get("WORLD_SIZE", "1"))
 pytestmark = pytest.mark.skipif(WORLD_SIZE not in (2, 4, 8), reason="requires PCP2/4/8")
 
 
+@pytest.mark.parametrize("ordinary_v2", [False, True, "match_sharded"])
 @torch.inference_mode()
-def test_threshold_changes_and_owner_switch_in_the_same_captured_bucket(monkeypatch):
+def test_threshold_changes_and_owner_switch_in_the_same_captured_bucket(monkeypatch, ordinary_v2):
     topk, minimum = 2048, 131073
     rank, local_rank = int(os.environ["RANK"]), int(os.environ["LOCAL_RANK"])
     torch.npu.set_device(local_rank)
@@ -108,6 +109,11 @@ def test_threshold_changes_and_owner_switch_in_the_same_captured_bucket(monkeypa
 
         def forward(inputs):
             if inputs is None:
+                if ordinary_v2:
+                    full_scan = pcp_indexer.UnshardedIndexerV2Inputs(
+                        offsets, local_lens, local_table, tokens, ordinary_v2 == "match_sharded"
+                    )
+                    return full_scan.scan(q, w, scale, cache, kscale, topk)
                 return DeviceOperator.indexer_select_post_process(
                     q,
                     scale,
