@@ -21,6 +21,7 @@ from vllm_ascend.attention.context_parallel import pcp_indexer
         ([262144] + [2048] * 7, 131073, (0,)),
         ([2048, 159744, 165888] + [2048] * 5, 160000, (1, 2)),
         ([159744, 159744, 2048], 159744, (0, 1)),
+        ([165888, 159744, 131072, 2048], 160000, (0, 1, 2)),
         ([159744, 159744], 159745, ()),
         ([262144, 32768, 32769], 131073, (0, 2)),
         ([262145, 32769, 32770], 131073, (0, 2)),
@@ -28,8 +29,8 @@ from vllm_ascend.attention.context_parallel import pcp_indexer
         ([], 0, ()),
     ],
 )
-@pytest.mark.parametrize("graph_slots", [None, 8])
-def test_step_plan(lengths, minimum, expected, graph_slots):
+@pytest.mark.parametrize("graph_capacity", [None, 8])
+def test_step_plan(lengths, minimum, expected, graph_capacity):
     n = len(lengths)
     # The backing arrays also contain a stale row beyond the real requests.
     batch = SimpleNamespace(
@@ -38,9 +39,10 @@ def test_step_plan(lengths, minimum, expected, graph_slots):
         num_computed_tokens_np=np.array([*lengths, 999999]) - 1,
         is_prefilling_np=np.zeros(n + 1, dtype=bool),
     )
-    plan = pcp_indexer.plan_pcp_indexer_step(batch, minimum, 8, graph_slots=graph_slots)
+    plan = pcp_indexer.plan_pcp_indexer_step(batch, minimum, 8, graph_capacity=graph_capacity)
     if expected:
-        assert plan == pcp_indexer.PCPIndexerPlan(expected, graph_slots or len(expected), graph_slots is not None)
+        slots = len(expected) if graph_capacity is None else (2 if len(expected) <= 2 else 8)
+        assert plan == pcp_indexer.PCPIndexerPlan(expected, slots, graph_capacity is not None)
     else:
         assert plan is None
 
@@ -157,7 +159,7 @@ def test_multiple_requests_exchange_real_rank_payloads_and_restore_outputs(monke
                 restore[offsets[i] : offsets[i + 1]] = torch.arange(pos, pos + scheduled[i])
                 pos += scheduled[i]
         batch = SimpleNamespace(query_start_loc_np=offsets, seq_lens=torch.tensor(lengths, dtype=torch.int32))
-        slots = 3 if full_graph else len(selected)
+        slots = (2 if len(selected) <= 2 else 8) if full_graph else len(selected)
         context = SimpleNamespace(
             global_batch=batch,
             global_block_tables=(table,),
@@ -167,6 +169,7 @@ def test_multiple_requests_exchange_real_rank_payloads_and_restore_outputs(monke
 
         def run_rank(rank):
             def all_gather(packet, dim):
+                assert packet.numel() == slots * topk * 2
                 packets[rank] = packet
                 barrier.wait()
                 gathered = torch.cat(packets, dim=dim)
@@ -209,8 +212,7 @@ def test_multiple_requests_exchange_real_rank_payloads_and_restore_outputs(monke
             layout = inputs.metadata
             assert inputs.metadata is layout
             if full_graph:
-                assert len(storage[rank]) == 1
-                saved = next(iter(storage[rank].values()))
+                saved = storage[rank][0, tokens, padded_reqs, slots]
                 assert saved.local_table.data_ptr() == inputs.local_table.data_ptr()
                 assert "metadata" not in vars(saved)
             else:
@@ -250,6 +252,10 @@ def test_multiple_requests_exchange_real_rank_payloads_and_restore_outputs(monke
 
     for scenario in scenarios:
         run_step(*scenario)
+    if full_graph:
+        for buffers in storage:
+            assert set(buffers) == {(0, tokens, tokens, 2), (0, tokens, tokens, 8)}
+            assert len({entry.selection.data_ptr() for entry in buffers.values()}) == 2
 
 
 def test_traced_layout_reads_new_lengths_owners_and_slot_counts(monkeypatch):

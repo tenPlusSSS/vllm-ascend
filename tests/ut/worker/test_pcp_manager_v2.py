@@ -1831,7 +1831,8 @@ def test_hisparse_sharded_dummy_preserves_local_request_states(query_len):
     assert context.local_num_tokens == 2 * query_len
 
 
-def test_sharded_dummy_and_replay_share_the_restore_buffer():
+@pytest.mark.parametrize("slots", [2, 4])
+def test_sharded_dummy_and_replay_share_the_restore_buffer(slots):
     device = torch.device("cpu")
     manager = AscendPCPManager(2, 0, device, max_num_reqs=4, max_num_tokens=4)
     manager.global_input_buffers = AscendInputBuffers(4, 4, device)
@@ -1845,12 +1846,12 @@ def test_sharded_dummy_and_replay_share_the_restore_buffer():
         patch("vllm_ascend.worker.v2.pcp_manager.update_cos_sin"),
     ):
         local_batch = AscendInputBatch.make_dummy(2, 2, manager.input_buffers)
-        manager.capture_mixed_indexer = True
+        manager.capture_indexer_slots = slots
         capture = manager._build_sharded_dummy_attention_context(local_batch, query_len=1)
         assert capture.indexer_plan.requests == (0,)
-        assert capture.indexer_plan.slots == 4
+        assert capture.indexer_plan.slots == slots
         manager._indexer_plan = capture.indexer_plan
-        manager.capture_mixed_indexer = False
+        manager.capture_indexer_slots = 0
         idle = manager._build_sharded_dummy_attention_context(local_batch, query_len=1)
         assert idle.indexer_plan is None
 

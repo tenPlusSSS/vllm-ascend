@@ -42,7 +42,8 @@ def test_threshold_changes_and_owner_switch_in_the_same_captured_bucket(monkeypa
     )
     monkeypatch.setattr(pcp_indexer, "get_pcp_group", lambda: group)
     try:
-        tokens, heads, dim, block, slots = 2, 32, 128, 128, 3
+        tokens, heads, dim, block = 2, 32, 128, 128
+        capacity = tokens * WORLD_SIZE
         scenarios = [
             ([0, 1, 0], [minimum - 1, 1, 128], ()),
             ([0, 1, 0], [minimum, 128, 1], (0,)),
@@ -71,7 +72,7 @@ def test_threshold_changes_and_owner_switch_in_the_same_captured_bucket(monkeypa
         )
         graph_buffers = {}
 
-        def stage(owners, lengths, capture_mixed=False):
+        def stage(owners, lengths, capture_slots=0):
             local = [i for i, owner in enumerate(owners) if owner == rank]
             n = len(owners)
             pages = torch.randperm(3 * width, generator=rng).view(3, width)[:n].int()
@@ -95,9 +96,9 @@ def test_threshold_changes_and_owner_switch_in_the_same_captured_bucket(monkeypa
                 query_start_loc_np=np.arange(n + 1),
                 seq_lens=torch.tensor(lengths, device="npu", dtype=torch.int32),
             )
-            plan = pcp_indexer.plan_pcp_indexer_step(batch, minimum, WORLD_SIZE, graph_slots=slots)
-            if capture_mixed:
-                plan = pcp_indexer.PCPIndexerPlan((0,), slots, True)
+            plan = pcp_indexer.plan_pcp_indexer_step(batch, minimum, WORLD_SIZE, graph_capacity=capacity)
+            if capture_slots:
+                plan = pcp_indexer.PCPIndexerPlan((0,), capture_slots, True)
             context = SimpleNamespace(
                 indexer_plan=plan,
                 global_batch=batch,
@@ -105,7 +106,7 @@ def test_threshold_changes_and_owner_switch_in_the_same_captured_bucket(monkeypa
                 global_block_tables=(pages.npu(),),
             )
             inputs = pcp_indexer.build_pcp_indexer_metadata(common, context, 0, block, graph_buffers)
-            return inputs, local, query, weights, scales, pages, plan
+            return inputs, local, query, weights, scales, pages, context
 
         def forward(inputs):
             if inputs is None:
@@ -138,25 +139,36 @@ def test_threshold_changes_and_owner_switch_in_the_same_captured_bucket(monkeypa
             return pcp_indexer.finish_pcp_indexer_topk(ids, scores, metadata, tokens)
 
         graphs = {}
-        for mixed in (False, True):
+        for slots in (*reversed(pcp_indexer.pcp_indexer_graph_slot_sizes(capacity)), 0):
             for _ in range(2):
-                inputs, *_ = stage([0, 1, 0], [1, 1, 1], capture_mixed=mixed)
+                inputs, *_ = stage([0, 1, 0], [1, 1, 1], capture_slots=slots)
                 forward(inputs)
             torch.npu.synchronize()
-            inputs, *_ = stage([0, 1, 0], [1, 1, 1], capture_mixed=mixed)
+            inputs, *_ = stage([0, 1, 0], [1, 1, 1], capture_slots=slots)
             graph = torch.npu.NPUGraph()
             with torch.npu.graph(graph):
                 output = forward(inputs)
-            graphs[mixed] = graph, output
+            graphs[slots] = graph, output
 
         # No matches, one match, two on different owners, all selected, an idle
-        # helper and a return to ordinary replay. Only two graphs are captured.
+        # helper and a return to ordinary replay in the same model bucket.
         for owners, lengths, selected in scenarios:
-            inputs, local, query, weights, scales, pages, plan = stage(owners, lengths)
+            inputs, local, query, weights, scales, pages, context = stage(owners, lengths)
+            plan = context.indexer_plan
             assert (plan.requests if plan else ()) == selected
-            graph, result = graphs[inputs is not None]
+            replay_slots = plan.slots if plan else 0
+            expected_slots = 2 if len(selected) <= 2 else capacity
+            assert replay_slots == (expected_slots if selected else 0)
+            graph, result = graphs[replay_slots]
             graph.replay()
             result_cpu = result.cpu()
+            if replay_slots == 2:
+                # Refill the full-capacity graph with exactly the same inputs.
+                context.indexer_plan = pcp_indexer.PCPIndexerPlan(selected, capacity, True)
+                pcp_indexer.build_pcp_indexer_metadata(common, context, 0, block, graph_buffers)
+                full_graph, full_result = graphs[capacity]
+                full_graph.replay()
+                torch.testing.assert_close(full_result.cpu(), result_cpu)
             for row, req in enumerate(local):
                 length = lengths[req]
                 page_ids = pages[req, : (length + block - 1) // block].long()

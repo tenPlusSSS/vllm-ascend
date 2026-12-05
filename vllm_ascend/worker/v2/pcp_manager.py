@@ -130,7 +130,7 @@ class AscendPCPManager(PCPManager):
     _gathered_kv_slot_mappings: torch.Tensor | None
     _pad_slot_id: torch.Tensor
     indexer_min_seq_len: int | None = None
-    capture_mixed_indexer: bool = False
+    capture_indexer_slots: int = 0
     _indexer_plan: PCPIndexerPlan | None = None
     # The runner's global input buffers, which back global graph metadata.
     global_input_buffers: AscendInputBuffers | None = None
@@ -489,13 +489,11 @@ class AscendPCPManager(PCPManager):
         self._pad_hidden_restore_idx(global_batch)
         self._indexer_plan = None
         if self.indexer_min_seq_len is not None and not local_batch.is_dummy:
-            graph_slots = (
-                self._get_global_graph_num_reqs(local_batch.num_tokens_after_padding, query_len=1)
-                if padded_num_reqs is not None
-                else None
+            graph_capacity = (
+                self._get_global_graph_num_reqs(padded_num_reqs, query_len=1) if padded_num_reqs is not None else None
             )
             self._indexer_plan = plan_pcp_indexer_step(
-                global_batch, self.indexer_min_seq_len, self.pcp_world_size, graph_slots=graph_slots
+                global_batch, self.indexer_min_seq_len, self.pcp_world_size, graph_capacity=graph_capacity
             )
         if not self.is_decode_sharded:
             local_batch = self._pad_replicated_decode_graph(global_batch, local_batch)
@@ -817,13 +815,7 @@ class AscendPCPManager(PCPManager):
         # Capture and replay consume the same restore-index storage.
         hidden_restore_idx = self._hidden_restore_idx_buffer[:num_tokens]
         torch.arange(num_tokens, device=self.device, out=hidden_restore_idx)
-        plan = (
-            PCPIndexerPlan(
-                (0,), self._get_global_graph_num_reqs(input_batch.num_tokens_after_padding, query_len=1), True
-            )
-            if self.capture_mixed_indexer
-            else None
-        )
+        plan = PCPIndexerPlan((0,), self.capture_indexer_slots, True) if self.capture_indexer_slots else None
         return AscendPCPAttentionContext(
             indexer_plan=plan,
             global_batch=global_batch,

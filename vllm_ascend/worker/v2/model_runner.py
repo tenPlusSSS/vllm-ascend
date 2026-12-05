@@ -570,6 +570,8 @@ class NPUModelRunner(GPUModelRunner):
                 self.pcp_manager.set_runner_state(self.vllm_config, kv_cache_config, self.input_buffers)
                 if self.ascend_config.enable_pcp_indexer_sharding:
                     self.pcp_manager.indexer_min_seq_len = self.ascend_config.pcp_indexer_sharding_min_seq_len
+                    if isinstance(self.cudagraph_manager, PCPIndexerAclGraphManager):
+                        self.cudagraph_manager.configure_indexer_graphs(self.pcp_manager)
                 if isinstance(self.speculator, DraftModelSpeculator):
                     self.pcp_manager.set_speculator(self.speculator)
                 self.model_state.pcp_manager = self.pcp_manager

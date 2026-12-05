@@ -12,6 +12,7 @@ from vllm.distributed import get_pcp_group
 from vllm_ascend.device.device_op import DeviceOperator
 
 SFA_INDEXER_KERNEL_BLOCK_SIZE = 128
+_SMALL_GRAPH_SLOTS = 2
 
 
 @dataclass(frozen=True)
@@ -23,8 +24,13 @@ class PCPIndexerPlan:
     full_graph: bool
 
 
+def pcp_indexer_graph_slot_sizes(capacity: int) -> tuple[int, ...]:
+    """Fixed collective widths for one FULL decode bucket, smallest first."""
+    return (capacity,) if capacity <= _SMALL_GRAPH_SLOTS else (_SMALL_GRAPH_SLOTS, capacity)
+
+
 def plan_pcp_indexer_step(
-    batch, minimum: int, world_size: int, *, graph_slots: int | None = None
+    batch, minimum: int, world_size: int, *, graph_capacity: int | None = None
 ) -> PCPIndexerPlan | None:
     """Minimize the longest visible KV scan, then the number of shared decode requests."""
     n = batch.num_reqs
@@ -49,10 +55,11 @@ def plan_pcp_indexer_step(
     requests = tuple(np.flatnonzero(decode & (lengths > target)).tolist())
     if not requests:
         return None
-    if graph_slots is None:
+    if graph_capacity is None:
         return PCPIndexerPlan(requests, len(requests), False)
-    assert len(requests) <= graph_slots, "The FULL graph bucket must cover the selected global decode rows"
-    return PCPIndexerPlan(requests, graph_slots, True)
+    assert len(requests) <= graph_capacity, "The FULL graph bucket must cover the selected global decode rows"
+    slots = next(size for size in pcp_indexer_graph_slot_sizes(graph_capacity) if len(requests) <= size)
+    return PCPIndexerPlan(requests, slots, True)
 
 
 @dataclass
