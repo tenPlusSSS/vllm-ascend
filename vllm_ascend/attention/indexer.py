@@ -76,8 +76,13 @@ from vllm_ascend.utils import (
     enable_sfa_dcp_replicated_indexer,
     enable_sfa_dcp_sharded_indexer,
     is_pd_decode_recompute_scheduler_enabled,
+    vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, wait_for_device_metadata
+
+if not vllm_version_is("0.34.0"):
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
 if HAS_TRITON:
     from vllm_ascend.ops.triton.indexer_quant_cache_int8 import (
@@ -281,6 +286,12 @@ class AscendSFAIndexerCache(DeepseekV32IndexerCache):
         # mypy --follow-imports skip cannot see the upstream dataclass fields.
         return replace(self.cache_spec, block_size=vllm_config.cache_config.block_size)  # type: ignore[call-arg]
 
+    if not vllm_version_is("0.34.0"):
+
+        def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
+            spec = self.get_kv_cache_spec(vllm_config)
+            return None if spec is None else FullAttentionManager.layer_config(spec)
+
     def get_attn_backend(self):
         return self.backend_cls
 
@@ -462,8 +473,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             elif self.c8_k_cache_dtype == torch.int8:
                 self.c8_k_scale_cache_dtype = torch.float16
 
-        config = get_ascend_config()
-        if self.enable_sparse_li_c8 and (config.enable_pcp_indexer_sharding or config.enable_indexer_v2_unsharded):
+        ascend_config = get_ascend_config()
+        if self.enable_sparse_li_c8 and (
+            ascend_config.enable_pcp_indexer_sharding or ascend_config.enable_indexer_v2_unsharded
+        ):
             if (
                 self.c8_k_cache_dtype != torch.int8
                 or self.n_head not in (32, 64)
@@ -478,7 +491,13 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             self.c4_k_op_dtype = torch_npu.float4_e2m1fn_x2
 
         vllm_config = get_current_vllm_config()
-        spec = self._build_cache_spec(self.k_cache.get_kv_cache_spec(vllm_config), vllm_config)
+        if vllm_version_is("0.34.0"):
+            source = self.k_cache.get_kv_cache_spec(vllm_config)
+        else:
+            config = self.k_cache.get_kv_cache_config(vllm_config)
+            assert config is not None
+            source = config.spec
+        spec = self._build_cache_spec(source, vllm_config)
         # TODO: Make upstream DeepseekV32IndexerCache a PluggableLayer so the
         # Ascend cache layer can be selected directly and create its backend,
         # instead of the backend replacing an already-created cache layer.
@@ -1458,12 +1477,6 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             dtype=torch.int32,
             device=device,
         )
-        if self.use_sharded_dcp:
-            group = get_dcp_group()
-            collective_ranks = sorted(group.ranks)
-            self.dcp_collective_rank_order = torch.tensor(
-                [collective_ranks.index(rank) for rank in group.ranks], dtype=torch.int32, device=device
-            )
         if self.use_pcp:
             self._pcp_indexer_slot_capacity = (
                 max_num_input_tokens * vllm_config.parallel_config.prefill_context_parallel_size
@@ -1921,7 +1934,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             kv_gather_block_ids, block_table = build_sfa_dcp_compact_kv_metadata(
                 block_table,
                 self.replicated_col_idx_buf,
-                self.dcp_collective_rank_order,
+                self.dcp_size,
                 self.kernel_block_size,
                 self.vllm_config.parallel_config.cp_kv_cache_interleave_size,
                 global_dcp_block_table=global_table,
